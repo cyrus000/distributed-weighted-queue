@@ -6,6 +6,7 @@ const Module = require('module');
 const originalLoad = Module._load;
 const stores = {};
 const channels = {};
+const versions = {};
 let connectionCount = 0;
 const redisControl = {
   multiError: null,
@@ -43,29 +44,45 @@ class FakeRedisClient extends EventEmitter {
   }
 
   eval(script, options) {
-    if (redisControl.multiError) {
-      return Promise.reject(redisControl.multiError);
-    }
-
-    if (redisControl.publishError) {
-      return Promise.reject(redisControl.publishError);
-    }
-
     const listName = options.keys[0];
-    const channel = options.keys[1];
     const list = storeFor(listName);
+    const isRead = script.indexOf('GET') !== -1;
+
+    if (isRead) {
+      if (redisControl.lengthError) {
+        return Promise.reject(redisControl.lengthError);
+      }
+      return Promise.resolve([
+        String(versions[options.keys[1]] || 0),
+        list.length,
+      ]);
+    }
+
+    if (redisControl.multiError || redisControl.publishError) {
+      return Promise.reject(redisControl.multiError || redisControl.publishError);
+    }
+
+    const channel = options.keys[1];
+    const versionName = options.keys[2];
     let payload = null;
+    let found = false;
 
     if (script.indexOf('LPUSH') !== -1) {
       list.unshift(options.arguments[0]);
       stores[listName] = list.slice(0, Number(options.arguments[1]));
     } else {
       payload = list.pop() || null;
+      found = payload !== null;
     }
 
     const size = storeFor(listName).length;
-    (channels[channel] || []).forEach((listener) => listener(String(size), channel));
-    return Promise.resolve(script.indexOf('LPUSH') !== -1 ? size : [payload, size]);
+    versions[versionName] = (versions[versionName] || 0) + 1;
+    (channels[channel] || []).forEach((listener) => {
+      listener(`${size}:${versions[versionName]}`, channel);
+    });
+    return Promise.resolve(script.indexOf('LPUSH') !== -1
+      ? [versions[versionName], size]
+      : [payload, size, found ? 1 : 0, versions[versionName]]);
   }
 
   connect() {
@@ -130,6 +147,7 @@ function resetRedis() {
   connectionCount = 0;
   Object.keys(stores).forEach((key) => delete stores[key]);
   Object.keys(channels).forEach((key) => delete channels[key]);
+  Object.keys(versions).forEach((key) => delete versions[key]);
   redisControl.multiError = null;
   redisControl.lengthError = null;
   redisControl.publishError = null;
@@ -145,7 +163,7 @@ function makeQueue(weights, options) {
 
 function invoke(target, method, ...args) {
   return new Promise((resolve) => {
-    args.push((err, value) => resolve({ err, value }));
+    args.push((err, value, found) => resolve({ err, value, found }));
     target[method](...args);
   });
 }
@@ -171,6 +189,7 @@ test('constructor normalizes weights, applies defaults and creates shard configs
   assert.strictEqual(connectionCount, 8);
   assert.strictEqual(queue.generateListConfig(2).listName, 'test:l:listName::2');
   assert.strictEqual(queue.generateListConfig(2).sizeChannel, 'test:channelSize:2');
+  assert.strictEqual(queue.generateListConfig(2).versionName, 'test:version:2');
 
   const defaults = makeQueue([1]);
   assert.strictEqual(defaults.config.baseKey, 'weightLists');
@@ -199,6 +218,7 @@ test('DataList serializes, caps and retrieves FIFO values while publishing sizes
   const list = new DataList({}, {
     listName: 'items',
     sizeChannel: 'sizes',
+    versionName: 'items:version',
     maxListSize: 1,
   });
   const sizes = [];
@@ -222,8 +242,18 @@ test('DataList serializes, caps and retrieves FIFO values while publishing sizes
       null,
       null,
     ]);
-    assert.deepStrictEqual(sizes, [0, 1, 1, 0, 0, 0]);
-  });
+    assert.deepStrictEqual(sizes, [0, 1, 1, 0]);
+    return invoke(list, 'put', null);
+  })
+    .then((putResult) => {
+      assert.ifError(putResult.err);
+      return invoke(list, 'get');
+    })
+    .then((getResult) => {
+      assert.ifError(getResult.err);
+      assert.strictEqual(getResult.value, null);
+      assert.strictEqual(getResult.found, true);
+    });
 });
 
 test('DataList reports serialization, Redis command and publish errors', () => {
@@ -231,6 +261,7 @@ test('DataList reports serialization, Redis command and publish errors', () => {
   const list = new DataList({}, {
     listName: 'errors',
     sizeChannel: 'error-sizes',
+    versionName: 'errors:version',
     maxListSize: 5,
   });
 
@@ -268,6 +299,7 @@ test('DataList reports invalid JSON from a stored Redis value', () => {
   const list = new DataList({}, {
     listName: 'invalid',
     sizeChannel: 'invalid-sizes',
+    versionName: 'invalid:version',
     maxListSize: 5,
   });
   stores.invalid = ['not-json'];
@@ -291,6 +323,8 @@ test('queue puts into the requested shard and reports aggregate sizes', () => {
     assert.ifError(result.err);
     assert.strictEqual(queue.getSize(), 2);
     assert.strictEqual(queue.activeTotalWeight, queue.totalWeight);
+    queue.shards[0].updateSize(0, 0, true);
+    assert.strictEqual(queue.getSize(), 2);
     return invoke(queue, 'put', 2, 'invalid');
   }).then((result) => {
     assert(result.err instanceof RangeError);
@@ -308,7 +342,7 @@ test('queue returns null when empty and samples only active shards', () => {
 
     const populated = {
       getLastSize: () => 1,
-      get(cb) { cb(null, 'found'); },
+      get(cb) { cb(null, 'found', true); },
     };
     queue.shards[1] = populated;
     queue.shardSizes[1] = 1;
@@ -318,6 +352,7 @@ test('queue returns null when empty and samples only active shards', () => {
     return invoke(queue, 'get').then((result) => {
       assert.ifError(result.err);
       assert.strictEqual(result.value, 'found');
+      assert.strictEqual(result.found, true);
       assert.strictEqual(queue.activeTotalWeight, queue.normalizedWeights[1]);
     });
   });
